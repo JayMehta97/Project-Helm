@@ -71,6 +71,8 @@ DASHED = re.compile(r"^\s*[╌┄─]{20,}\s*$")
 # "Ask  Color ✔   Pets   Submit" (several; ✔ marks an answered one), and ends a multi-select list
 # with an unnumbered "Submit" (or "Next") row that the → key highlights.
 ASK_LINE = re.compile(r"^Ask(?:\s+·\s+(.+)|((?:\s{2,}\S.*?)+))\s*$")
+# A dialog taller than the window loses its top edge, and Claude Code says how much is missing under the options.
+CUT_ROW = re.compile(r"^\s*↑\s*(\d+) more lines?\s*$")
 END_ROW = re.compile(r"^\s*(❯)?\s+(Submit|Next)\s*$")
 
 
@@ -110,9 +112,21 @@ def parse_dialog(lines):
         n += 1
     first = opt_rows[0] if opt_rows else hint_i
 
-    top = next((i for i in range(first - 1, max(-1, first - 60), -1) if SOLID.match(lines[i])), None)
-    if top is None:
-        return None
+    # With a hint line the dialog is certain, so its top edge may be any distance up (a long command).
+    # cut: lines missing above the screen (0: none, None: some, number not known).
+    cut_row = next((i for i in range(first, hint_i) if CUT_ROW.match(lines[i])), None)
+    cut = 0
+    if cut_row is not None:
+        cut, top = int(CUT_ROW.match(lines[cut_row]).group(1)), -1
+        lines[cut_row] = ""
+    else:
+        far = -1 if hint else max(-1, first - 60)
+        top = next((i for i in range(first - 1, far, -1) if SOLID.match(lines[i])), None)
+        if top is None:
+            # No edge and no such row: a dialog only if it has a hint and options with exactly one highlighted.
+            if not hint or len(opt_rows) < 2 or sum(bool(OPTION.match(lines[r]).group(1)) for r in opt_rows) != 1:
+                return None
+            cut, top = None, -1
 
     # Questions with previews draw a box to the right of the options: cut it off.
     preview = any(BOX_RIGHT.search(lines[r]) for r in opt_rows)
@@ -176,7 +190,7 @@ def parse_dialog(lines):
     if not options:
         return None
     return {"kind": kind, "head": head, "options": options, "tabs": tabs, "q": q,
-            "multi": any(o["check"] is not None for o in options), "hint": hint, "end_row": end_row,
+            "multi": any(o["check"] is not None for o in options), "hint": hint, "end_row": end_row, "cut": cut,
             "preview": preview or "add notes" in hint.lower()}
 
 

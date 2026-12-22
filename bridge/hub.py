@@ -114,8 +114,9 @@ class Hub:
         self.transcripts = {}     # chat id -> Transcript
         self.last_state = {}      # chat id -> state (for push transitions)
         self.last_push = {}       # (chat id, kind) -> time
-        self.turn_origin = {}     # chat id -> "phone" | "mac": who sent the message that started the current turn
+        self.turn_origin = {}     # chat id -> "phone" | "mac": where the last message or answer came from
         self.phone_input_at = {}  # chat id -> time the phone last sent a message or answered
+        self.question_at = {}     # chat id -> time its open question or plan appeared
         self.last_esc = {}
         self.prompt_tasks = {}    # chat id -> task reading its dialog
         self.loginwatch = None    # bridge.loginwatch.LoginWatch
@@ -341,6 +342,8 @@ class Hub:
         elif ev == "typing":
             c = self.reg.typing(msg.get("sid"))
             if c:
+                if c.state == "blocked" or c.pending:
+                    self.mark_mac(c.id, "key pressed on the Mac while it waits")
                 await self.broadcast({"t": "state", "chat": c.public()}, chat=c.id)
 
     # ---------- push ----------
@@ -386,22 +389,33 @@ class Hub:
         what = prompt_summary(c.prompt) or {"permission": "Needs permission", "input": "Needs your input"}.get(c.block_kind, "Needs you")
         await self._push(cid, "blocked", f"{project} · {what}"[:110], title or "", url)
 
-    def mark_phone(self, cid):
+    def mark_phone(self, cid, why):
         self.phone_input_at[cid] = time.time()
-        self.turn_origin[cid] = "phone"
+        self.set_origin(cid, "phone", why)
+
+    def mark_mac(self, cid, why):
+        self.phone_input_at.pop(cid, None)
+        self.set_origin(cid, "mac", why)
+
+    def set_origin(self, cid, origin, why):
+        if self.turn_origin.get(cid) != origin:
+            self.turn_origin[cid] = origin
+            log.info("chat %s now follows the %s: %s", cid[:8], origin, why)
 
     async def _push(self, cid, kind, title, body, url, min_gap=15):
         key = (cid, kind)
         if time.time() - self.last_push.get(key, 0) < min_gap:
             return
+        why = "phone turn"
         if self.turn_origin.get(cid) != "phone":
+            why = "Mac turn, Mac left alone"
             away = AWAY_S.get(kind, AWAY_S["blocked"])
             if not await asyncio.to_thread(presence.away_for, away):
                 log.info("push %s %s skipped: Mac turn and Mac in use", kind, cid[:8])
                 return
         self.last_push[key] = time.time()
         res = await asyncio.to_thread(push.send, title, body, url, f"{cid}:{kind}")
-        log.info("push %s %s -> %s", kind, cid[:8], res)
+        log.info("push %s %s (%s) -> %s", kind, cid[:8], why, res)
 
     async def on_hook(self, iterm_env, payload):
         if self.loginwatch:
@@ -412,13 +426,23 @@ class Hub:
         c = await self.reg.hook(iterm_env, payload)
         log.info("hook %s %s -> %s", payload.get("hook_event_name"), (payload.get("session_id") or "")[:8],
                  c.id[:8] if c else "unlinked")
-        if c and payload.get("hook_event_name") == "UserPromptSubmit" \
-                and time.time() - self.phone_input_at.get(c.id, 0) > PHONE_PROMPT_S:
-            self.turn_origin[c.id] = "mac"
+        ev = payload.get("hook_event_name")
+        if c and ev == "UserPromptSubmit" and time.time() - self.phone_input_at.get(c.id, 0) > PHONE_PROMPT_S:
+            self.mark_mac(c.id, "message")
+        if c and payload.get("tool_name") in ("AskUserQuestion", "ExitPlanMode"):
+            if ev == "PreToolUse":
+                self.question_at[c.id] = time.time()
+            elif ev in ("PostToolUse", "PostToolUseFailure"):
+                # Answered, and not by the phone: so on the Mac (this also catches a mouse click).
+                asked = self.question_at.pop(c.id, None)
+                if asked and self.phone_input_at.get(c.id, 0) < asked:
+                    self.mark_mac(c.id, "answer")
         if c and payload.get("hook_event_name") == "StopFailure":
             project, _ = self.chat_label(c)
             await self._push(c.id, "error", f"{project} · stopped with an error",
                              str(payload.get("error") or payload.get("reason") or "")[:180], f"/#chat={c.id}")
+        if self.health:
+            await self.health.retry()
 
     @staticmethod
     def screen_extras(snap):
@@ -488,6 +512,7 @@ class Hub:
 
     async def read_prompt(self, cid):
         """A chat just became blocked: read its dialog off the screen (it can take a moment to draw)."""
+        lines = []
         try:
             for _ in range(20):
                 c = self.reg.chats.get(cid)
@@ -495,7 +520,8 @@ class Hub:
                     return
                 try:
                     snap = await self.iterm.call("screen", sid=cid)
-                    if self.set_prompt(c, parse_dialog(snap.get("lines", []))):
+                    lines = snap.get("lines", [])
+                    if self.set_prompt(c, parse_dialog(lines)):
                         await self.broadcast({"t": "state", "chat": c.public()})
                         if c.prompt and self.health:
                             await self.health.clear("dialog")
@@ -506,7 +532,8 @@ class Hub:
             c = self.reg.chats.get(cid)
             # ~8 s of tries and still a waiting chat with no readable dialog: the screen layout probably changed
             if c and c.state == "blocked" and not c.prompt and c.block_kind in ("question", "plan", "permission") \
-                    and self.iterm.connected and self.health:
+                    and self.iterm.connected and self.health \
+                    and prompt_draft(lines) is None:   # the message box is back: it was answered meanwhile
                 await self.health.report("dialog", where=os.path.basename(c.cwd or "") or None,
                                          extra=f"(It was a {c.block_kind} dialog.)")
         finally:
@@ -557,7 +584,7 @@ class Hub:
             d = await self.dialog_now(c)
             if not d or not d["options"]:
                 raise ValueError("answered_elsewhere")
-            self.mark_phone(c.id)
+            self.mark_phone(c.id, "answer")
             if "answers" in msg:
                 await self.answer_questions(c, d, msg["answers"])
             elif "picks" in msg:
@@ -732,7 +759,7 @@ class Hub:
                     break
             else:
                 raise ValueError("Couldn't set the Mac's draft aside. Nothing was sent.")
-        self.mark_phone(c.id)
+        self.mark_phone(c.id, "message")
         await self.iterm.call("send", sid=c.id, text=text, paste=True)
         await asyncio.sleep(0.25 if "\n" in text or len(text) > 200 else 0.12)
         await self.iterm.call("keys", sid=c.id, keys=["enter"])
@@ -757,6 +784,8 @@ class Hub:
             if time.time() - self.last_esc.get(c.id, 0) < ESC_GAP_S:
                 raise ValueError("Esc was just sent; wait a second (two quick Esc presses open rewind)")
             self.last_esc[c.id] = time.time()
+        if c.state == "blocked":
+            self.mark_phone(c.id, "answer by keys")
         await self.iterm.call("keys", sid=c.id, keys=keys)
         self.reg.kick()
 

@@ -1,10 +1,11 @@
 """Web Push (VAPID) for Helm. Keys live in ~/.helm/vapid.json (mode 600); subscriptions in ~/.helm/push-subs.json."""
-import base64, json, os, time
+import base64, json, logging, os, time
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from pywebpush import WebPushException, webpush
 
+log = logging.getLogger("helm.push")
 HELM_DIR = os.path.expanduser("~/.helm")
 KEYS = os.path.join(HELM_DIR, "vapid.json")
 SUBS = os.path.join(HELM_DIR, "push-subs.json")
@@ -59,7 +60,8 @@ def remove_device(device: str):
 
 
 def send(title: str, body: str, url: str = "/", tag: str = None) -> dict:
-    """Send to every subscription. Removes dead ones (404/410). Returns counts."""
+    """Send to every subscription. Removes dead ones (404/410). Returns counts.
+    Every notification goes through here, so the "SENT" log lines are the full list of what the phone was sent."""
     k = keys()
     payload = json.dumps({"title": title, "body": body[:300], "url": url, "tag": tag})
     ok, dead, errors = 0, set(), []
@@ -76,6 +78,7 @@ def send(title: str, body: str, url: str = "/", tag: str = None) -> dict:
                 errors.append(f"{code}: {str(e)[:120]}")
     if dead:   # read again: a phone may have signed up while this was sending
         _write_private(SUBS, [s for s in subscriptions() if s["sub"]["endpoint"] not in dead])
+    log.info("SENT [%s] %r -> %s ok, %s removed, errors %s", tag or "-", title[:110], ok, len(dead), errors)
     return {"sent": ok, "removed": len(dead), "errors": errors}
 
 

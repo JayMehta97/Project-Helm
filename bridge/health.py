@@ -8,15 +8,18 @@ Each check reports a problem kind when it fails and clears it when the same thin
   hooks       a turn ran from start to finish with no hook event from that chat (helm-hook not running)
   transcript  a chat has been working for a while but its transcript file can't be found
 
-A new problem notifies the phone once per Claude Code version (remembered in ~/.helm/health.json),
-and the phone shows the open problems in a strip and in Settings.
+The phone app shows open problems in a strip and in Settings right away. A new one also sends a notification, once
+per Claude Code version (remembered in ~/.helm/health.json), but only when nobody is at the Mac. Until then it
+waits: later Claude Code hooks try again, and it is dropped if the problem goes away first.
 """
 import asyncio, json, logging, os, time
 
-from bridge import config, push
+from bridge import config, presence, push
 
 log = logging.getLogger("helm.health")
 FILE = os.path.join(config.HELM_DIR, "health.json")
+AWAY_S = 3 * 60      # the Mac counts as left alone after this long without input (or when locked)
+RETRY_GAP_S = 60     # hooks come in bursts: look again at most this often
 
 TEXT = {
     "agents": ("Can't read chat states",
@@ -39,6 +42,8 @@ class Health:
     def __init__(self, on_change=None):
         self.on_change = on_change     # async callback() when the list of problems changes
         self.problems = {}             # kind -> {"kind","title","detail","version","since","where"}
+        self.waiting = {}              # kind -> (key, title, body): notifications held while the Mac is in use
+        self.tried_at = 0.0
         self.versions = set()          # Claude Code versions running now
         try:
             self.notified = set(json.load(open(FILE)).get("notified", []))
@@ -64,17 +69,33 @@ class Health:
         log.warning("health: %s (Claude Code %s, %s) %s", kind, ver, where, extra or "")
         key = f"{kind}@{ver}"
         if key not in self.notified:
-            self.notified.add(key)
-            self._save()
             body = f"Claude Code {ver}: {detail}" if ver else detail
-            try:
-                await asyncio.to_thread(push.send, f"Helm · {title}", body[:180], "/#settings", f"health:{kind}")
-            except Exception as e:
-                log.warning("health push failed: %s", e)
+            self.waiting[kind] = (key, f"Helm · {title}", body[:180])
+            await self.deliver()
         if self.on_change:
             await self.on_change()
 
+    async def retry(self):
+        """Called when a hook arrives: send what was held, if the Mac has been left alone since."""
+        if self.waiting and time.monotonic() - self.tried_at >= RETRY_GAP_S:
+            await self.deliver()
+
+    async def deliver(self):
+        self.tried_at = time.monotonic()
+        if not await asyncio.to_thread(presence.away_for, AWAY_S):
+            log.info("health notification held, Mac in use: %s", ", ".join(self.waiting))
+            return
+        while self.waiting:
+            kind, (key, title, body) = self.waiting.popitem()
+            self.notified.add(key)
+            self._save()
+            try:
+                await asyncio.to_thread(push.send, title, body, "/#settings", f"health:{kind}")
+            except Exception as e:
+                log.warning("health push failed: %s", e)
+
     async def clear(self, kind):
+        self.waiting.pop(kind, None)
         if self.problems.pop(kind, None):
             log.info("health: %s works again", kind)
             if self.on_change:

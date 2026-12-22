@@ -1494,6 +1494,14 @@ function permBody(p) {
   return lines.length ? `<div class="cmd">${esc(lines.join("\n"))}</div>` : "";
 }
 
+// A box taller than the Mac's window: its first lines aren't on the screen. Say so, unless the whole text came with the hook.
+function withCut(p, panel) {
+  const t = p.tool || {}, inp = t.input || {};
+  const whole = p.kind === "permission" ? ["Bash", "Edit", "MultiEdit", "Write", "WebFetch"].includes(t.name) : p.kind === "plan" && t.name === "ExitPlanMode" && inp.plan;
+  if (p.cut === 0 || p.cut === undefined || whole) return panel;
+  const n = p.cut ? `${p.cut} more line${p.cut === 1 ? "" : "s"}` : "More lines";
+  return { ...panel, body: `<p class="where">↑ ${n} above, not visible on the Mac's screen</p>${panel.body || ""}` };
+}
 function permPanel(c, p) {
   const main = [], rare = [];
   p.options.forEach((o, i) => {
@@ -1686,10 +1694,10 @@ function panelFor(c) {
   const p = c.prompt; if (!p) return null;
   const sig = promptSig(p);
   if (S.psig[c.id] !== sig) { if (S.psig[c.id] !== undefined && !toolQuestions(p)) forgetQuestion(c.id); S.psig[c.id] = sig; }
-  if (p.kind === "permission") return permPanel(c, p);
-  if (p.kind === "plan") return planPanel(c, p);
+  if (p.kind === "permission") return withCut(p, permPanel(c, p));
+  if (p.kind === "plan") return withCut(p, planPanel(c, p));
   if (p.kind === "question") return questionPanel(c, p);
-  return dialogPanel(c, p);
+  return withCut(p, dialogPanel(c, p));
 }
 function panelKey(c) {
   const mine = (o) => Object.keys(o).filter((k) => k.startsWith(c.id + ":") && o[k]).map((k) => [k, o[k]]);

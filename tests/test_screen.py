@@ -2,7 +2,7 @@
 
 Run: .venv/bin/python tests/test_screen.py
 """
-import os, sys
+import json, os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from bridge.screen import parse_dialog
@@ -105,6 +105,26 @@ check("review: Submit answers is option 1", d["options"][0]["label"] == "Submit 
 
 d = parse_dialog(PERMISSION)
 check("permission prompt unchanged", d["kind"] == "permission" and d["tabs"] == [] and d["end_row"] is None)
+
+# Real screens (Claude Code 2.1.355): a 71-line command in a 50-row window (top edge gone) and in a 90-row one.
+LONG = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "long_permission.json")))
+labels = lambda d: [(o["label"][:16], o["more"]) for o in d["options"]]
+WANT = [("Yes", []), ("Yes, and always a", []), ("Yes, and switch t", []), ("No", [])]
+WANT = [(a[:16], b) for a, b in WANT]
+d = parse_dialog(LONG["50"])
+check("cut box: read, as a permission", d and d["kind"] == "permission")
+check("cut box: says 35 lines are missing", d and d["cut"] == 35)
+check("cut box: '↑ 35 more lines' is not part of an option", d and labels(d) == WANT)
+check("cut box: all visible lines kept", d and d["head"][0].startswith("echo line 31 ") and "touch made_by_test" in d["head"])
+d = parse_dialog(LONG["90"])
+check("long box, edge 75 lines up: read whole", d and d["kind"] == "permission" and d["cut"] == 0 and labels(d) == WANT)
+check("long box: starts at its title", d and d["head"][0] == "Bash command" and "echo line 1 of a long harmless test command" in d["head"])
+d = parse_dialog([l for l in LONG["50"] if "more lines" not in l])
+check("cut box without that row: read, number not known", d and d["cut"] is None and labels(d) == WANT)
+check("short box: nothing missing", parse_dialog(PERMISSION)["cut"] == 0)
+check("a numbered list in a reply is not a dialog", parse_dialog(["Steps:", "1. Build", "2. Ship", "", "Esc to cancel stops it"]) is None)
+check("a numbered list above the message box is not a dialog",
+      parse_dialog(["Steps:", "1. Build", "2. Ship", RULE, "❯ ", RULE, "  ⏵⏵ auto mode on"]) is None)
 
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} passed")

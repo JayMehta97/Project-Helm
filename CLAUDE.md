@@ -98,6 +98,7 @@ Tests (none of them touch real settings or logins):
 .venv/bin/python tests/test_screen.py
 .venv/bin/python tests/test_keepawake.py
 .venv/bin/python tests/test_push.py
+.venv/bin/python tests/test_notify.py
 .venv/bin/python tests/test_reconnect.py
 /usr/bin/python3 tests/test_setup.py
 /usr/bin/python3 tests/test_claude_switch.py
