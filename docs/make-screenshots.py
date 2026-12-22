@@ -1,4 +1,4 @@
-"""Remakes the README's screenshots: the real phone app, filled with made-up chats. Nothing here is used by Helm.
+"""Remakes the README's screenshots: the real phone app, filled with made-up work chats. Nothing here is used by Helm.
 Starts a small local server and headless Chrome with an empty throwaway profile; reads none of your chats.
 
 Run: python3 docs/make-screenshots.py [name ...]
@@ -28,10 +28,10 @@ const perm = { kind: "permission", head: ["Bash command", "", "npm run migrate -
 const chat = (id, project, title, state, x) => ({ id, sessionId: id, cwd: "/Users/you/code/" + project, project, title, state, block: null, waitingFor: null, laptopTyping: false, ctx: 20, model: "Opus", mode: "default", rev: 1, tabIndex: 1, windowIndex: 1, windowId: "w1", branch: "main", prompt: null, lastDoneAt: null, ...x });
 const chats = [
   chat("site", "website", "Add sign-in to the new site", "blocked", { block: "question", prompt: ask, activity: "Which sign-in should the new site use?", ctx: 31 }),
-  chat("api", "orders-api", "Move orders to the new table", "blocked", { block: "permission", prompt: perm, activity: "Run npm run migrate", ctx: 58, branch: "new-orders-table" }),
-  chat("shop", "shop", "Fix the checkout total", "working", { activity: "Running the tests", ctx: 42, branch: "fix-total" }),
-  chat("notes", "notes-app", "Search inside notes", "idle", { lastDoneAt: ago(12), ctx: 24, windowId: "w2", windowIndex: 2 }),
-  chat("blog", "blog", "Speed up the home page", "idle", { lastDoneAt: ago(47), ctx: 83, windowId: "w2", windowIndex: 2 })];
+  chat("api", "orders-api", "Move orders to the new table", "blocked", { block: "permission", prompt: perm, activity: "Run npm run migrate", ctx: 58, branch: "new-orders-table", windowId: "w2", windowIndex: 2 }),
+  chat("shop", "checkout", "Fix the checkout total", "working", { activity: "Running the tests", ctx: 42, branch: "fix-total" }),
+  chat("dashboard", "dashboard", "Add filters to the orders page", "idle", { lastDoneAt: ago(12), ctx: 24 }),
+  chat("search", "search-api", "Speed up product search", "idle", { lastDoneAt: ago(47), ctx: 83, windowId: "w2", windowIndex: 2 })];
 const events = {
   shop: [{ k: "user", text: "The checkout total is wrong when a discount code is used. Find out why and fix it.", ts: ago(6) },
     { k: "assistant", text: "I'll look at how the total is worked out first.", ts: ago(6) },
@@ -44,9 +44,9 @@ for (const l of Object.values(events)) l.forEach((e, i) => { e.seq = i + 1; });
 window.WebSocket = class { constructor() { this.readyState = 1; setTimeout(() => this.onopen && this.onopen(), 5); }
   close() {} tell(m) { setTimeout(() => this.onmessage && this.onmessage({ data: JSON.stringify(m) }), 5); }
   send(s) { const m = JSON.parse(s);
-    if (m.t === "auth") { this.tell({ t: "hello" }); this.tell({ t: "chats", chats, iterm: true, terminals: [], windows: [{ id: "w1", n: 1, label: "Work", tabs: 3 }, { id: "w2", n: 2, label: "Personal", tabs: 2 }], health: null, battery: { pct: 82, power: false, charging: false, draining: true, state: "discharging", left: 400 }, awake: { on: true, until: Math.ceil(now / 3600000) * 3600 + 7200, ok: true } }); }
+    if (m.t === "auth") { this.tell({ t: "hello" }); this.tell({ t: "chats", chats, iterm: true, terminals: [], windows: [{ id: "w1", n: 1, label: "Frontend", tabs: 3 }, { id: "w2", n: 2, label: "Backend", tabs: 2 }], health: null, battery: { pct: 82, power: false, charging: false, draining: true, state: "discharging", left: 400 }, awake: { on: true, until: Math.ceil(now / 3600000) * 3600 + 7200, ok: true } }); }
     if (m.t === "sub") this.tell({ t: "events", id: m.id, items: events[m.id] || [], reset: true, more: false }); } };
-const lists = { "/api/projects": { projects: ["blog", "notes-app", "orders-api", "shop", "website"].map((name, i) => ({ id: "p" + i, name, short: "~/code/" + name, branch: name === "shop" ? "fix-total" : "main", open: chats.filter((c) => c.project === name).length })) },
+const lists = { "/api/projects": { projects: ["checkout", "dashboard", "orders-api", "search-api", "website"].map((name, i) => ({ id: "p" + i, name, short: "~/code/" + name, branch: ({ checkout: "fix-total", "orders-api": "new-orders-table" })[name] || "main", open: chats.filter((c) => c.project === name).length })) },
   "/api/devices": { me: "a", devices: [{ id: "a", name: "iPhone", created: now / 1000 }] }, "/api/account": { enabled: false }, "/api/commands": { commands: [] } };
 window.fetch = async (u) => new Response(JSON.stringify(lists[String(u).split("?")[0]] || {}), { headers: { "Content-Type": "application/json" } });
 navigator.serviceWorker.register = () => Promise.resolve();
