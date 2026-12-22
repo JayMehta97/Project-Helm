@@ -1,4 +1,4 @@
-"""Names the user gives iTerm2 windows from the phone ("Work", "Personal"), so chats can be grouped
+"""Names the user gives iTerm2 windows from the phone ("App", "Backend"), so chats can be grouped
 and new chats opened in a window by name rather than by "Window 2".
 
 Kept in ~/.helm/window-labels.json, keyed by iTerm2's window id. The helper also stores the name on the

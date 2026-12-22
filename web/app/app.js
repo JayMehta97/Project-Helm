@@ -1998,7 +1998,7 @@ function pickWindow(body) {
 }
 function labelWindow(id) {
   const w = winById(id);
-  modal(`<h2>Name ${esc(w.label || `Window ${w.n || ""}`)}</h2><p>A short name, like Work or Personal. Leave it empty to go back to "Window ${w.n || ""}".</p>
+  modal(`<h2>Name ${esc(w.label || `Window ${w.n || ""}`)}</h2><p>A short name, like App or Backend. Leave it empty to go back to "Window ${w.n || ""}".</p>
     <input id="winname" class="input" maxlength="40" value="${esc(w.label || "")}" autocorrect="off" enterkeyhint="done">
     <button class="btn go" data-act="win-label-go" data-w="${esc(id)}">Save</button><button class="btn line" data-act="win-label-back">Cancel</button>`);
   setTimeout(() => { const f = $("#winname"); if (f) { f.focus(); f.select(); } }, 50);
