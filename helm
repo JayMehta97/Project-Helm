@@ -1,0 +1,568 @@
+#!/usr/bin/python3
+"""Set up and look after Helm on this Mac.
+
+  ./helm install      show what will change, ask, then set Helm up (safe to run again, e.g. after an update)
+  ./helm check        test every part and say how to fix what's missing
+  ./helm pair         show a code to pair a phone   (also: pair list, pair revoke ID)
+  ./helm restart      restart the bridge, e.g. after editing ~/.helm/config.json
+  ./helm uninstall    undo what install did
+
+Options for install and uninstall:
+  --yes        don't ask
+  --dry-run    only show what would change
+  --no-start   change files only: don't touch launchd or Tailscale (for testing)
+  --purge      with uninstall: also delete ~/.helm (paired phones, settings, uploads, logs)
+"""
+import copy, json, os, plistlib, pwd, re, shutil, subprocess, sys, tempfile, time, urllib.request
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+HELM_DIR = os.path.join(HOME, ".helm")
+BACKUPS = os.path.join(HELM_DIR, "backup")
+CONFIG = os.path.join(HELM_DIR, "config.json")
+STATUSLINE = os.path.join(HELM_DIR, "statusline.json")
+SETTINGS = os.path.join(HOME, ".claude", "settings.json")
+LABEL = "com.helm.bridge"
+PLIST = os.path.join(HOME, "Library", "LaunchAgents", LABEL + ".plist")
+ITERM_DIR = os.path.join(HOME, "Library", "Application Support", "iTerm2")
+AUTOLAUNCH = os.path.join(ITERM_DIR, "Scripts", "AutoLaunch", "helm_iterm.py")
+HELPER = os.path.join(ROOT, "iterm", "helm_iterm.py")
+VENV = os.path.join(ROOT, ".venv")
+VENV_PY = os.path.join(VENV, "bin", "python")
+HOOK = '"%s"' % os.path.join(ROOT, "bin", "helm-hook")
+TAP = '"%s"' % os.path.join(ROOT, "bin", "helm-statusline-tap")
+EVENTS = ["SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
+          "PermissionRequest", "PermissionDenied", "Notification", "PreCompact", "PostCompact", "Stop", "StopFailure"]
+DEFAULT_CONFIG = {"accounts": False, "allow_commands": [], "block_commands": [], "port": 47321}
+FLAGS = {"--yes", "--dry-run", "--no-start", "--purge"}
+
+
+class Stop(Exception):
+    pass
+
+
+def run(cmd, timeout=60, **kw):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True,
+                              timeout=timeout, **kw)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        return subprocess.CompletedProcess(cmd, 124, out.decode() if isinstance(out, bytes) else out)
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 127, str(e))
+
+
+# ---------- files ----------
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+    except ValueError as e:
+        raise Stop("%s isn't valid JSON (%s). Fix it first; nothing was changed." % (path, e))
+
+
+def write_file(path, data, mode=None):
+    """Replace a file in one step. Follows a symlink, so a settings file kept in a dotfiles folder stays linked."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if mode is None:
+        mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".helm-tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def write_json(path, data, mode=None):
+    write_file(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode(), mode)
+
+
+def port():
+    p = read_json(CONFIG, {}).get("port", DEFAULT_CONFIG["port"])
+    if type(p) is not int or not 1024 <= p <= 65535:
+        raise Stop('%s: "port" must be a number from 1024 to 65535.' % CONFIG)
+    return p
+
+
+# ---------- what's on this Mac ----------
+def tailscale():
+    app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+    return shutil.which("tailscale") or (app if os.path.exists(app) else None)
+
+
+def ts(*args, **kw):
+    return run([tailscale() or "tailscale"] + list(args), env=dict(os.environ, TAILSCALE_BE_CLI="1"), **kw)
+
+
+def ts_state():
+    """(problem or None, this Mac's Tailscale name)"""
+    if not tailscale():
+        return "Tailscale isn't installed. Get it from https://tailscale.com/download and sign in.", None
+    try:
+        d = json.loads(ts("status", "--json", timeout=15).stdout)
+    except ValueError:
+        return "Tailscale isn't running. Open the Tailscale app and sign in.", None
+    if d.get("BackendState") != "Running":
+        return "Tailscale isn't connected. Open the Tailscale app, sign in and connect.", None
+    if (d.get("Self") or {}).get("Tags"):
+        return "This Mac is a tagged Tailscale device, so Helm can't tell who owns it. Sign in as yourself.", None
+    host = ((d.get("Self") or {}).get("DNSName") or "").rstrip(".")
+    if not host:
+        return "This Mac has no Tailscale name. Turn on MagicDNS at https://login.tailscale.com/admin/dns", None
+    return None, host
+
+
+def serve_target():
+    """Where https://<this Mac>/ goes now, or None. Raises Stop when the answer can't be read."""
+    r = ts("serve", "status", "--json", timeout=15)
+    try:
+        d = json.loads(r.stdout or "{}") or {}
+    except ValueError:
+        raise Stop("Couldn't read Tailscale's serve settings: %s" % r.stdout.strip()[:200])
+    for host, web in (d.get("Web") or {}).items():
+        if host.endswith(":443"):
+            h = (web.get("Handlers") or {}).get("/")
+            if h:
+                return h.get("Proxy") or h.get("Path") or "something else"
+    return None
+
+
+def iterm_app():
+    for p in ("/Applications/iTerm.app", os.path.join(HOME, "Applications", "iTerm.app")):
+        if os.path.isdir(p):
+            return p
+    out = run(["mdfind", "kMDItemCFBundleIdentifier == 'com.googlecode.iterm2'"], timeout=15).stdout.splitlines()
+    return next((p for p in out if p.endswith(".app") and os.path.isdir(p)), None)
+
+
+def iterm_runtime():
+    """iTerm2's own Python, which runs the helper. Older versions keep it in iterm2env*, newer ones in uv."""
+    try:
+        names = os.listdir(ITERM_DIR)
+    except OSError:
+        return False
+    return any(n.startswith("iterm2env") for n in names) or os.path.isdir(os.path.join(ITERM_DIR, "uv", "venvs"))
+
+
+def python_for_venv():
+    """A Python 3.10+ to build with when uv isn't there."""
+    for n in ("python3.13", "python3.12", "python3.11", "python3.10", "python3.14", "python3"):
+        for d in os.environ.get("PATH", "").split(os.pathsep) + ["/opt/homebrew/bin", "/usr/local/bin"]:
+            p = os.path.join(d, n)
+            if os.access(p, os.X_OK) and run([p, "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).returncode == 0:
+                return p
+    return None
+
+
+def uv():
+    return shutil.which("uv") or next((p for p in ("/opt/homebrew/bin/uv", os.path.join(HOME, ".local/bin/uv"))
+                                       if os.access(p, os.X_OK)), None)
+
+
+def real_home():
+    return os.path.realpath(HOME) == os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def plist_folder():
+    try:
+        with open(PLIST, "rb") as f:
+            return plistlib.load(f).get("WorkingDirectory")
+    except (OSError, plistlib.InvalidFileException):
+        return None
+
+
+def commands_in(settings):
+    for groups in (settings.get("hooks") or {}).values():
+        for g in groups:
+            for h in g.get("hooks") or []:
+                yield h.get("command") or ""
+    yield (settings.get("statusLine") or {}).get("command") or ""
+
+
+def helm_folder(command):
+    m = re.match(r'"?(/.*)/bin/helm-(?:hook|statusline-tap)"?\s*$', command)
+    return m.group(1) if m else None
+
+
+def other_install(settings):
+    """The folder of a different, still existing Helm set up on this Mac, or None."""
+    found = [plist_folder()] + [helm_folder(c) for c in commands_in(settings)]
+    if os.path.islink(AUTOLAUNCH):
+        found.append(os.path.dirname(os.path.dirname(os.readlink(AUTOLAUNCH))))
+    return next((f for f in found if f and os.path.isdir(f) and os.path.realpath(f) != ROOT), None)
+
+
+def bridge_status():
+    try:
+        with open(os.path.join(HELM_DIR, "local.token")) as f:
+            tok = f.read().strip()
+        req = urllib.request.Request("http://127.0.0.1:%d/api/status" % port(), headers={"Authorization": "Bearer " + tok})
+        return json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5))
+    except Exception:
+        return None
+
+
+# ---------- Claude Code settings ----------
+def is_hook(command):
+    return bool(re.search(r'/bin/helm-hook"?\s*$', command or ""))
+
+
+def is_tap(command):
+    return bool(re.search(r'/bin/helm-statusline-tap"?\s*$', command or ""))
+
+
+def without_hooks(settings):
+    s = copy.deepcopy(settings)
+    hooks = s.get("hooks") or {}
+    for ev in list(hooks):
+        groups = []
+        for g in hooks[ev]:
+            had = g.get("hooks") or []
+            kept = [h for h in had if not is_hook(h.get("command"))]
+            if kept or not had:
+                groups.append(dict(g, hooks=kept) if had else g)
+        if groups or not hooks[ev]:
+            hooks[ev] = groups
+        else:
+            del hooks[ev]
+    if "hooks" in s and not hooks:
+        del s["hooks"]
+    return s
+
+
+def with_helm(settings):
+    """(settings with Helm's hooks and status-line tap, the status line that was there or None)"""
+    s = copy.deepcopy(settings)
+    hooks = s.setdefault("hooks", {})
+    for ev in EVENTS:
+        ours = [h for g in hooks.get(ev, []) for h in g.get("hooks") or [] if is_hook(h.get("command"))]
+        for h in ours:
+            h["command"] = HOOK      # set up before from a folder that has moved
+        if not ours:
+            hooks.setdefault(ev, []).append({"hooks": [{"type": "command", "command": HOOK, "async": True}]})
+    old = s.get("statusLine")
+    if old and is_tap(old.get("command")):
+        s["statusLine"] = dict(old, command=TAP)
+        return s, None
+    s["statusLine"] = dict(old or {"type": "command"}, command=TAP)
+    return s, old
+
+
+def without_helm(settings, saved):
+    s = without_hooks(settings)
+    if is_tap((s.get("statusLine") or {}).get("command")):
+        if saved.get("command"):
+            s["statusLine"] = dict(s["statusLine"], command=saved["command"])
+        else:
+            del s["statusLine"]
+    return s
+
+
+def backup_settings():
+    if not os.path.exists(SETTINGS):
+        return None
+    os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+    dst = os.path.join(BACKUPS, time.strftime("settings-%Y%m%d-%H%M%S.json"))
+    shutil.copyfile(SETTINGS, dst)
+    os.chmod(dst, 0o600)
+    return dst
+
+
+# ---------- launchd ----------
+def plist_data():
+    dirs = [os.path.dirname(p) for p in (shutil.which("claude"), shutil.which("tailscale")) if p]
+    dirs += [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    out = os.path.join(HELM_DIR, "logs", "bridge.out")
+    return {"Label": LABEL, "ProgramArguments": [VENV_PY, "-m", "bridge.app"], "WorkingDirectory": ROOT,
+            "EnvironmentVariables": {"PATH": ":".join(dict.fromkeys(dirs)), "PYTHONUNBUFFERED": "1"},
+            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5, "ProcessType": "Interactive",
+            "StandardOutPath": out, "StandardErrorPath": out}
+
+
+def stop_bridge():
+    target = "gui/%d/%s" % (os.getuid(), LABEL)
+    run(["launchctl", "bootout", target])
+    for _ in range(40):
+        if run(["launchctl", "print", target]).returncode != 0:
+            return
+        time.sleep(0.25)
+
+
+def start_bridge():
+    stop_bridge()
+    r = run(["launchctl", "bootstrap", "gui/%d" % os.getuid(), PLIST])
+    if r.returncode:
+        raise Stop("macOS wouldn't start the bridge: %s" % r.stdout.strip())
+    for _ in range(180):   # the first start after an install can take a while
+        if bridge_status():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+# ---------- commands ----------
+def ask(question, flags):
+    if "--yes" in flags:
+        return
+    try:
+        ok = input("\n%s [y/N] " % question).strip().lower() in ("y", "yes")
+    except EOFError:
+        ok = False
+    if not ok:
+        raise Stop("Stopped. Nothing was changed. (Add --yes to go ahead without this question.)")
+
+
+def cmd_install(flags):
+    start = "--no-start" not in flags and real_home()
+    if sys.platform != "darwin":
+        raise Stop("Helm only runs on a Mac.")
+    settings = read_json(SETTINGS, {})
+    if not isinstance(settings, dict):
+        raise Stop("%s must hold a JSON object." % SETTINGS)
+    other = other_install(settings)
+    if other:
+        raise Stop("Helm is already set up on this Mac from another folder:\n  %s\n"
+                   "Uninstall that one first, or keep using it. Nothing was changed." % other)
+    for d in ("Desktop", "Documents", "Downloads", os.path.join("Library", "Mobile Documents")):
+        if (ROOT + os.sep).startswith(os.path.join(HOME, d) + os.sep):
+            raise Stop("macOS stops background programs from reading ~/%s. Move this folder somewhere else, "
+                       "for example ~/helm, then run install again. Nothing was changed." % d)
+    missing = []
+    if not shutil.which("claude"):
+        missing.append("Claude Code: https://code.claude.com/docs/en/setup (then open a new terminal)")
+    if not iterm_app():
+        missing.append("iTerm2: https://iterm2.com")
+    if not uv() and not python_for_venv():
+        missing.append("Python 3.10 or newer, or uv: https://docs.astral.sh/uv/")
+    serve = None
+    if start:
+        problem, _ = ts_state()
+        if problem:
+            missing.append(problem)
+        else:
+            serve = serve_target()
+    if missing:
+        raise Stop("These are needed first:\n  - " + "\n  - ".join(missing) + "\nNothing was changed.")
+    target = "http://127.0.0.1:%d" % port()
+    if serve and serve != target:
+        raise Stop("Tailscale already serves %s at this Mac's address, and Helm needs that address.\n"
+                   "Free it first (see `tailscale serve status`), then run install again. Nothing was changed." % serve)
+
+    new, old_line = with_helm(settings)
+    print("Helm will:")
+    print("  - install its Python packages in %s" % VENV)
+    print("  - keep its settings, paired phones and logs in %s" % HELM_DIR)
+    if new != settings:
+        print("  - add a hook on %d events to %s, next to your own hooks (a backup is kept)" % (len(EVENTS), SETTINGS))
+        print("  - read the status-line data" + ("; your status line stays as it is" if old_line else ""))
+    print("  - add its helper to iTerm2's AutoLaunch scripts")
+    print("  - run its bridge in the background and at login (%s)" % PLIST)
+    if start and not serve:
+        print("  - share the bridge with your own Tailscale devices: tailscale serve --bg %d" % port())
+    if not start:
+        print("  (files only: launchd and Tailscale are left alone)")
+    if "--dry-run" in flags:
+        print("\nDry run: nothing was changed.")
+        return 0
+    ask("Go ahead?", flags)
+
+    print("\nInstalling Python packages…")
+    req = os.path.join(ROOT, "requirements.txt")
+    if uv():
+        steps = [] if os.path.exists(VENV_PY) else [[uv(), "venv", "--python", "3.12", VENV]]
+        steps.append([uv(), "pip", "install", "--python", VENV_PY, "-r", req])
+    else:
+        steps = [] if os.path.exists(VENV_PY) else [[python_for_venv(), "-m", "venv", VENV]]
+        steps.append([VENV_PY, "-m", "pip", "install", "--disable-pip-version-check", "-r", req])
+    for s in steps:
+        r = run(s, timeout=900, cwd=ROOT)
+        if r.returncode:
+            raise Stop("This failed: %s\n%s" % (" ".join(s), r.stdout.strip()[-1500:]))
+
+    for d in (HELM_DIR, os.path.join(HELM_DIR, "logs"), os.path.join(HELM_DIR, "status")):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    if not os.path.exists(CONFIG):
+        write_json(CONFIG, DEFAULT_CONFIG, 0o600)
+
+    if new != settings:
+        saved = backup_settings()
+        if not is_tap((settings.get("statusLine") or {}).get("command")):
+            write_json(STATUSLINE, {"command": (old_line or {}).get("command")}, 0o600)
+        write_json(SETTINGS, new)
+        print("Claude Code settings updated." + (" Backup: %s" % saved if saved else ""))
+
+    os.makedirs(os.path.dirname(AUTOLAUNCH), exist_ok=True)
+    if os.path.lexists(AUTOLAUNCH):
+        if not os.path.islink(AUTOLAUNCH):
+            raise Stop("%s is a file Helm didn't make. Move it away, then run install again." % AUTOLAUNCH)
+        os.unlink(AUTOLAUNCH)
+    os.symlink(HELPER, AUTOLAUNCH)
+
+    write_file(PLIST, plistlib.dumps(plist_data()), 0o644)
+    if start:
+        print("Starting the bridge…")
+        if not start_bridge():
+            print("The bridge didn't answer yet. See %s/logs/bridge.out" % HELM_DIR)
+        if not serve:
+            r = ts("serve", "--bg", str(port()), timeout=45)
+            if r.returncode or serve_target() != target:
+                print("\nTailscale needs you to allow HTTPS for your devices. Its message:\n%s\n"
+                      "Follow its link, then run ./helm install again." % r.stdout.strip())
+    print("\nFiles are in place. Now run ./helm check: it lists what's left to do by hand.")
+    return 0
+
+
+def cmd_check(_flags):
+    bad = [0]
+
+    def line(ok, what, fix=None):
+        print("  %s  %s" % ("ok " if ok else "FIX", what))
+        if not ok:
+            bad[0] += 1
+            for l in (fix or "").splitlines():
+                print("         %s" % l)
+        return ok
+
+    print("Programs")
+    claude = shutil.which("claude")
+    line(claude, "Claude Code " + (run(["claude", "--version"], timeout=20).stdout.strip().split(" ")[0] if claude else "not found"),
+         "Install it: https://code.claude.com/docs/en/setup")
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        line(False, "CLAUDE_CONFIG_DIR is set", "Helm only reads ~/.claude, so chats started with this setting won't work in Helm.")
+    app = iterm_app()
+    line(app, "iTerm2", "Install it: https://iterm2.com")
+    line(os.path.exists(VENV_PY), "Helm's Python packages", "Run ./helm install")
+
+    print("iTerm2")
+    line(run(["defaults", "read", "com.googlecode.iterm2", "EnableAPIServer"]).stdout.strip() == "1", "Python API is on",
+         "iTerm2 > Settings > General > Magic: turn on Enable Python API.")
+    line(iterm_runtime(), "Python runtime is installed", "iTerm2 menu bar > Scripts > Manage > Install Python Runtime.")
+    line(os.path.realpath(AUTOLAUNCH) == os.path.realpath(HELPER) and os.path.islink(AUTOLAUNCH), "Helm's helper is in AutoLaunch",
+         "Run ./helm install")
+
+    print("Claude Code settings")
+    settings = read_json(SETTINGS, {})
+    ours = [ev for ev in EVENTS if any(h.get("command") == HOOK for g in (settings.get("hooks") or {}).get(ev, [])
+                                       for h in g.get("hooks") or [])]
+    line(len(ours) == len(EVENTS), "Hooks (%d of %d)" % (len(ours), len(EVENTS)), "Run ./helm install")
+    if settings.get("disableAllHooks"):
+        line(False, "All hooks are turned off", "Remove disableAllHooks from ~/.claude/settings.json.")
+    line((settings.get("statusLine") or {}).get("command") == TAP, "Status-line data (context %)",
+         "Run ./helm install. If another tool set your status line since, it replaced Helm's.")
+
+    print("Bridge")
+    st = bridge_status()
+    if st and os.path.realpath(st.get("folder") or "") != ROOT:
+        line(False, "A Helm from another folder is running: %s" % st.get("folder"), "Uninstall one of the two.")
+    elif line(st, "Running", "Run ./helm restart. If it still fails, read ~/.helm/logs/bridge.out"):
+        line(st["iterm"], "Connected to iTerm2 (%d Claude chats open)" % st["chats"],
+             "Open iTerm2, then pick Scripts > AutoLaunch > helm_iterm.py, or quit and reopen iTerm2.\n"
+             "Quitting iTerm2 closes its tabs, so finish running work first.")
+        for p in st["problems"]:
+            line(False, p["title"], p["detail"])
+
+    print("Phone access")
+    problem, host = ts_state()
+    if line(not problem, "Tailscale is connected", problem):
+        try:
+            now = serve_target()
+        except Stop as e:
+            now = str(e)
+        line(now == "http://127.0.0.1:%d" % port(), "Your devices can open https://%s" % host,
+             "Run ./helm install, and follow Tailscale's link if it shows one. (Now: %s)" % (now or "not shared"))
+    if st:
+        line(st["devices"], "Phones paired: %d" % st["devices"],
+             "On the phone, open the address above, add it to the Home Screen and open it from there.\nThen run ./helm pair")
+        line(st["push"], "Notifications are on", "On the phone: Helm > Settings > Turn on notifications.")
+    print("\n%s" % ("Everything works." if not bad[0] else "%d to fix. Start with the first one: it may fix others." % bad[0]))
+    return 1 if bad[0] else 0
+
+
+def cmd_restart(_flags):
+    if plist_folder() != ROOT or not real_home():
+        raise Stop("Helm isn't set up from this folder. Run ./helm install")
+    print("Helm is running." if start_bridge() else "The bridge didn't answer. See ~/.helm/logs/bridge.out")
+    return 0
+
+
+def cmd_uninstall(flags):
+    settings = read_json(SETTINGS, {})
+    other = other_install(settings)
+    if other:
+        raise Stop("The Helm set up on this Mac runs from another folder:\n  %s\nUninstall it from there. Nothing was changed." % other)
+    start = "--no-start" not in flags and real_home()
+    new = without_helm(settings, read_json(STATUSLINE, {}))
+    target = "http://127.0.0.1:%d" % port()
+    served = start and not ts_state()[0] and serve_target() == target
+    print("Helm will:")
+    if start:
+        print("  - stop its bridge" + (" and stop sharing it on Tailscale" if served else ""))
+    print("  - remove its hooks from %s and put your status line back (a backup is kept)" % SETTINGS)
+    print("  - remove its iTerm2 helper and its login item")
+    purge = "--purge" in flags
+    print("  - DELETE %s: paired phones, settings, uploads and logs" % HELM_DIR if purge else
+          "  - keep %s (add --purge to delete it)" % HELM_DIR)
+    if purge and os.path.exists(os.path.join(HELM_DIR, "accounts.json")):
+        print("    Saved Claude logins stay in your Keychain. To delete them first: bin/claude-switch remove <name>")
+    if "--dry-run" in flags:
+        print("\nDry run: nothing was changed.")
+        return 0
+    ask("Go ahead?", flags)
+    if start and plist_folder():
+        stop_bridge()
+    if served:
+        r = ts("serve", "--https=443", "off", timeout=30)
+        if serve_target() == target:
+            print("Tailscale still shares the bridge's address. Turn it off with `tailscale serve` (%s)" % r.stdout.strip()[:200])
+    if new != settings:
+        saved = backup_settings()
+        write_json(SETTINGS, new)
+        if purge and saved:
+            keep = SETTINGS + ".before-helm-uninstall"
+            shutil.move(saved, keep)
+            saved = keep
+        print("Backup of your Claude Code settings: %s" % saved)
+    if os.path.islink(AUTOLAUNCH):
+        os.unlink(AUTOLAUNCH)
+    if os.path.exists(PLIST):
+        os.unlink(PLIST)
+    if purge:
+        shutil.rmtree(HELM_DIR, ignore_errors=True)
+    print("Helm is removed. You can delete this folder: %s\n"
+          "The helper stops when iTerm2 next quits. Delete Helm from the phone's Home Screen too." % ROOT)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "pair":
+        if not os.path.exists(VENV_PY):
+            raise Stop("Run ./helm install first.")
+        return subprocess.run([VENV_PY, "-m", "bridge.pair"] + rest, cwd=ROOT).returncode
+    todo = {"install": cmd_install, "check": cmd_check, "restart": cmd_restart, "uninstall": cmd_uninstall}.get(cmd)
+    unknown = [a for a in rest if a not in FLAGS]
+    if not todo or unknown:
+        raise Stop("Unknown: %s\n%s" % (" ".join([cmd] if not todo else unknown), __doc__))
+    return todo(set(rest))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Stop as e:
+        print("\n%s" % e, file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)

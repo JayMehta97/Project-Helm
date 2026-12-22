@@ -1,0 +1,717 @@
+#!/usr/bin/python3
+"""claude-switch: switch the Claude Code login on this Mac between saved accounts.
+
+  claude-switch                  show the active account
+  claude-switch list             saved accounts and days until each needs a re-login
+  claude-switch save <label>     save the current login under a short label
+  claude-switch <label>          make that account active (open chats use it on their next message)
+  claude-switch login <label>    log an account in WITHOUT touching the live login, then save it
+                                 (with --json: prints {"event":"url"} and reads {"code":..} lines on stdin, for Helm)
+  claude-switch remove <label>   forget a saved account
+
+Options: --force (switch even while a chat is busy), --json (machine output for Helm).
+
+Saved sign-ins are checked before use: a switch first has Claude Code renew the saved key (in a throwaway
+config folder, never the live login) and refuses if Anthropic no longer accepts it. `usage` does the same
+for saved accounts whose key has expired, so the Accounts screen shows which sign-ins still work.
+Every switch, save, sign-in and check is written to ~/.helm/logs/accounts.log (never a token).
+
+Safety: tokens never appear in arguments, output or files. Only /usr/bin/security touches the
+Keychain. Claude Code's own lock files are held while the live login changes, and everything is
+rolled back if a step fails.
+"""
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, unicodedata
+
+HOME = os.path.expanduser("~")
+USER = os.environ.get("USER") or os.getlogin()
+# HELM_CS_SANDBOX=<dir> runs everything against fake items/files (tests only; never the real login).
+SANDBOX = os.environ.get("HELM_CS_SANDBOX")
+LIVE_SERVICE = "helm-sandbox-live" if SANDBOX else "Claude Code-credentials"
+OUR_PREFIX = "helm-sandbox-account-" if SANDBOX else "helm-account-"
+CLAUDE_DIR = os.path.join(SANDBOX, ".claude") if SANDBOX else os.path.join(HOME, ".claude")
+CLAUDE_JSON = os.path.join(SANDBOX, ".claude.json") if SANDBOX else os.path.join(HOME, ".claude.json")
+HELM_DIR = os.path.join(SANDBOX, ".helm") if SANDBOX else os.path.join(HOME, ".helm")
+INDEX = os.path.join(HELM_DIR, "accounts.json")
+SECURITY = "/usr/bin/security"
+# Keychain sections that belong to one account. Everything else (MCP logins, plugin secrets) stays.
+ACCOUNT_KEYS = ("claudeAiOauth", "designOauth", "chatHistoryOauth", "cloudSessionsOauth", "organizationUuid")
+# Claude Code's own locks (proper-lockfile mkdir locks), in the order we take them.
+LOCKS = [  # (path, stale_ms)
+    (os.path.join(CLAUDE_DIR, ".oauth_refresh.lock"), 60000),
+    (os.path.join(CLAUDE_DIR, ".storage-write.lock"), 15000),
+    (os.path.join(SANDBOX or HOME, ".claude.lock"), 60000),
+    (CLAUDE_JSON + ".lock", 10000),
+]
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
+WARN_DAYS = 7
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=None):
+        super().__init__(msg)
+        self.code = code
+
+
+ACTLOG = os.path.join(HELM_DIR, "logs", "accounts.log")
+
+
+def actlog(action, **kw):
+    """One line per account action. Emails and labels only, never a token."""
+    try:
+        os.makedirs(os.path.dirname(ACTLOG), mode=0o700, exist_ok=True)
+        parts = " ".join(f"{k}={v}" for k, v in kw.items() if v is not None)
+        with open(ACTLOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {action} {parts}\n")
+    except OSError:
+        pass
+
+
+# ---------- output ----------
+JSON_OUT = "--json" in sys.argv
+
+
+def say(msg):
+    if not JSON_OUT:
+        print(msg)
+
+
+# ---------- keychain (secret never on argv) ----------
+def kc_read(service):
+    r = subprocess.run([SECURITY, "find-generic-password", "-s", service, "-a", USER, "-w"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return None
+    return json.loads(r.stdout.strip())
+
+
+def kc_write(service, data):
+    hexpw = json.dumps(data, separators=(",", ":")).encode().hex()
+    cmd = f'add-generic-password -U -a "{USER}" -s "{service}" -X {hexpw}\n'
+    r = subprocess.run([SECURITY, "-i"], input=cmd, capture_output=True, text=True)
+    if r.returncode != 0 or "error" in (r.stdout + r.stderr).lower():
+        raise Fail(f"Keychain write failed for '{service}' (security exit {r.returncode}).")
+    back = kc_read(service)
+    if back != data:
+        raise Fail(f"Keychain write for '{service}' could not be verified.")
+
+
+def kc_delete(service):
+    subprocess.run([SECURITY, "delete-generic-password", "-s", service, "-a", USER], capture_output=True)
+
+
+# ---------- files ----------
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def write_json_atomic(path, data, mode=0o600):
+    d = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def load_index():
+    return read_json(INDEX, {"accounts": {}})
+
+
+def save_index(idx):
+    os.makedirs(HELM_DIR, mode=0o700, exist_ok=True)
+    write_json_atomic(INDEX, idx)
+
+
+# ---------- locks ----------
+class Locks:
+    """Take Claude Code's mkdir locks so no chat refreshes or writes the login mid-switch."""
+
+    def __init__(self, locks, wait_s=12.0):
+        self.locks, self.wait_s, self.held = locks, wait_s, []
+
+    def __enter__(self):
+        deadline = time.time() + self.wait_s
+        for path, stale_ms in self.locks:
+            while True:
+                try:
+                    os.mkdir(path)
+                    self.held.append(path)
+                    break
+                except FileExistsError:
+                    try:
+                        age_ms = (time.time() - os.stat(path).st_mtime) * 1000
+                    except FileNotFoundError:
+                        continue
+                    if age_ms > stale_ms:  # abandoned lock, same rule Claude Code uses
+                        shutil.rmtree(path, ignore_errors=True)
+                        continue
+                    if time.time() > deadline:
+                        self.__exit__(None, None, None)
+                        raise Fail("A chat is refreshing or saving its login right now. Try again in a few seconds.")
+                    time.sleep(0.2)
+        return self
+
+    def touch(self):
+        now = time.time()
+        for p in self.held:
+            try:
+                os.utime(p, (now, now))
+            except OSError:
+                pass
+
+    def __exit__(self, *exc):
+        for p in reversed(self.held):
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+        self.held = []
+
+
+# ---------- helpers ----------
+def account_sections(blob):
+    return {k: blob[k] for k in ACCOUNT_KEYS if k in blob}
+
+
+def days_left(entry):
+    exp = (entry or {}).get("refreshTokenExpiresAt")
+    return None if not exp else (exp / 1000 - time.time()) / 86400
+
+
+def label_for_uuid(idx, uuid):
+    for label, a in idx["accounts"].items():
+        if a.get("accountUuid") == uuid:
+            return label
+    return None
+
+
+def check_label(label):
+    if not LABEL_RE.match(label or ""):
+        raise Fail("Labels are 1–24 letters, digits, '-' or '_' (e.g. home, work).")
+    if label in ("list", "save", "login", "remove", "status", "usage"):
+        raise Fail(f"'{label}' is a command name; pick another label.")
+
+
+def live_login():
+    live = kc_read(LIVE_SERVICE)
+    if not live or "claudeAiOauth" not in live:
+        raise Fail("No Claude Code login found in the Keychain. Log in with `claude` first.")
+    if "keychainOverflow" in live:
+        raise Fail("This login uses Claude Code's overflow storage, which claude-switch doesn't support yet.")
+    return live
+
+
+def busy_chats():
+    if SANDBOX:
+        return []
+    try:
+        out = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=20).stdout
+        data = json.loads(out)
+        data = data if isinstance(data, list) else data.get("sessions", [])
+        return [a for a in data if a.get("status") == "busy"]
+    except Exception:
+        return []
+
+
+def auth_email(env=None):
+    if SANDBOX:
+        return read_json(CLAUDE_JSON, {}).get("oauthAccount", {}).get("emailAddress")
+    try:
+        out = subprocess.run(["claude", "auth", "status", "--json"], capture_output=True, text=True,
+                             timeout=30, env=env).stdout
+        return json.loads(out).get("email")
+    except Exception:
+        return None
+
+
+def record(idx, label, oauth_account, sections):
+    o = sections["claudeAiOauth"]
+    idx["accounts"][label] = {
+        "email": (oauth_account or {}).get("emailAddress"),
+        "accountUuid": o.get("accountUuid"),
+        "plan": (oauth_account or {}).get("planDisplayName") or o.get("subscriptionType"),
+        "refreshTokenExpiresAt": o.get("refreshTokenExpiresAt"),
+        "savedAt": int(time.time()),
+    }
+
+
+def store_label(label, sections, oauth_account):
+    kc_write(OUR_PREFIX + label, {"sections": sections, "oauthAccount": oauth_account, "savedAt": int(time.time())})
+
+
+# ---------- commands ----------
+def cmd_status():
+    idx = load_index()
+    live = kc_read(LIVE_SERVICE) or {}
+    uuid = live.get("claudeAiOauth", {}).get("accountUuid")
+    label = label_for_uuid(idx, uuid)
+    email = read_json(CLAUDE_JSON, {}).get("oauthAccount", {}).get("emailAddress")
+    dl = days_left(live.get("claudeAiOauth"))
+    if JSON_OUT:
+        print(json.dumps({"active": label, "email": email, "daysLeft": dl}))
+        return
+    print(f"Active: {label or '(not saved)'}  {email or ''}" + (f"  · re-login in {dl:.0f} days" if dl else ""))
+    if not label:
+        print("Tip: save it with `claude-switch save <label>`.")
+
+
+def cmd_list():
+    idx = load_index()
+    live_uuid = (kc_read(LIVE_SERVICE) or {}).get("claudeAiOauth", {}).get("accountUuid")
+    rows = []
+    for label, a in sorted(idx["accounts"].items()):
+        dl = days_left(a)
+        rows.append({"label": label, "email": a.get("email"), "plan": a.get("plan"),
+                     "active": a.get("accountUuid") == live_uuid, "daysLeft": dl,
+                     "signin": "needs_signin" if a.get("signinDead") else ("ok" if a.get("checkedAt") else None),
+                     "checkedAt": a.get("checkedAt")})
+    if JSON_OUT:
+        print(json.dumps(rows))
+        return
+    if not rows:
+        print("No saved accounts yet. Save the current login with `claude-switch save <label>`.")
+    for r in rows:
+        dl = r["daysLeft"]
+        when = "expired, run `claude-switch login %s`" % r["label"] if dl is not None and dl <= 0 else (
+            f"re-login in {dl:.0f} days" + ("  ⚠" if dl is not None and dl <= WARN_DAYS else "") if dl is not None else "")
+        print(f"{'●' if r['active'] else ' '} {r['label']:<10} {r['email'] or '':<34} {r['plan'] or '':<10} {when}")
+
+
+def cmd_save(label, force=False):
+    check_label(label)
+    with Locks(LOCKS[:2]):
+        live = live_login()
+        oauth_account = read_json(CLAUDE_JSON, {}).get("oauthAccount")
+        sections = account_sections(live)
+        uuid = sections["claudeAiOauth"].get("accountUuid")
+        idx = load_index()
+        other = label_for_uuid(idx, uuid)
+        if other and other != label:
+            raise Fail(f"This account is already saved as '{other}'.")
+        existing = idx["accounts"].get(label)
+        if existing and existing.get("accountUuid") != uuid and not force:
+            raise Fail(f"'{label}' holds a different account ({existing.get('email')}). Use --force to overwrite.")
+        store_label(label, sections, oauth_account)
+    record(idx, label, oauth_account, sections)
+    save_index(idx)
+    actlog("save", label=label, email=(oauth_account or {}).get("emailAddress"))
+    say(f"Saved the current login as '{label}' ({(oauth_account or {}).get('emailAddress')}).")
+
+
+def cmd_switch(target, force=False):
+    check_label(target)
+    idx = load_index()
+    if target not in idx["accounts"]:
+        raise Fail(f"No saved account '{target}'. See `claude-switch list`.")
+    busy = busy_chats()
+    if busy and not force:
+        raise Fail(f"{len(busy)} chat(s) are mid-reply. Wait until they finish, or use --force.")
+    stored = kc_read(OUR_PREFIX + target)
+    if not stored:
+        raise Fail(f"The Keychain copy for '{target}' is missing. Run `claude-switch login {target}`.")
+    dl = days_left(stored["sections"].get("claudeAiOauth"))
+    if dl is not None and dl <= 0:
+        raise Fail(f"'{target}' login has expired. Run `claude-switch login {target}`.", "needs_signin")
+
+    with RenewLock(target):
+        # Make sure Anthropic still accepts the saved key before the live login is touched.
+        state, _ = check_saved(target, idx)
+        if state == "needs_signin":
+            actlog("switch-refused", to=target, why="sign-in no longer works")
+            raise Fail(f"{target}'s saved sign-in no longer works (Anthropic refused it), so nothing was switched. "
+                       f"Sign in to {target} again.", "needs_signin")
+        if state == "unreachable":
+            raise Fail(f"Couldn't reach Anthropic to check {target}'s sign-in, so nothing was switched. Try again.", "unreachable")
+        stored = kc_read(OUR_PREFIX + target)   # the check may have renewed it
+        _switch_locked(idx, target, stored, busy, dl)
+
+
+def _switch_locked(idx, target, stored, busy, dl):
+    with Locks(LOCKS) as lk:
+        live = live_login()
+        cfg_before = read_json(CLAUDE_JSON, {})
+        cur_uuid = live["claudeAiOauth"].get("accountUuid")
+        cur_label = label_for_uuid(idx, cur_uuid)
+        if cur_label is None:
+            raise Fail("The current login isn't saved under any label (was /login used by hand?). "
+                       "Save it first: `claude-switch save <label>`.")
+        # 1. Keep the current account's freshest tokens.
+        cur_sections = account_sections(live)
+        store_label(cur_label, cur_sections, cfg_before.get("oauthAccount"))
+        record(idx, cur_label, cfg_before.get("oauthAccount"), cur_sections)
+        if cur_label == target:
+            save_index(idx)
+            actlog("switch", to=target, note="already active")
+            say(f"'{target}' is already active (its saved copy was refreshed).")
+            if JSON_OUT:
+                emit({"ok": True, "active": target})
+            return
+        lk.touch()
+        # 2. Swap only the account sections; keep everything else in the live item.
+        new_live = {k: v for k, v in live.items() if k not in ACCOUNT_KEYS}
+        new_live.update(stored["sections"])
+        try:
+            kc_write(LIVE_SERVICE, new_live)
+            lk.touch()
+            if SANDBOX and os.environ.get("HELM_CS_FAIL_AFTER_KEYCHAIN"):
+                raise Fail("injected failure (sandbox test)")
+            cfg = read_json(CLAUDE_JSON, {})  # re-read right before writing
+            if stored.get("oauthAccount"):
+                cfg["oauthAccount"] = stored["oauthAccount"]
+            write_json_atomic(CLAUDE_JSON, cfg)
+        except BaseException:
+            kc_write(LIVE_SERVICE, live)  # roll back
+            cfg = read_json(CLAUDE_JSON, {})
+            if "oauthAccount" in cfg_before:
+                cfg["oauthAccount"] = cfg_before["oauthAccount"]
+                write_json_atomic(CLAUDE_JSON, cfg)
+            raise
+    save_index(idx)
+    want = idx["accounts"][target].get("email")
+    actlog("switch", frm=cur_label, to=target, email=want, uuid=stored["sections"]["claudeAiOauth"].get("accountUuid"))
+    got = auth_email()
+    if want and got and got != want:
+        actlog("switch-mismatch", to=target, got=got)
+        raise Fail(f"Switched, but Claude Code reports {got} instead of {want}. Check `claude auth status`.")
+    msg = f"Switched to '{target}' ({want}). Open chats use it from their next message."
+    if dl is not None and dl <= WARN_DAYS:
+        msg += f"\n⚠ '{target}' needs a re-login within {dl:.0f} days: `claude-switch login {target}`."
+    if busy:
+        msg += "\n(Some chats were mid-reply; their current reply may finish on the previous account.)"
+    say(msg)
+    if JSON_OUT:
+        emit({"ok": True, "active": target, "email": want})
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def login_relay(env, timeout=900):
+    """Run `claude auth login` in a pseudo-terminal for Helm: no browser opens on the Mac; the sign-in link
+    is printed as {"event":"url"} and a code arriving on stdin as {"code":..} is typed into the waiting login.
+    Only the link and the one-time code pass through here; tokens stay inside Claude Code and the Keychain."""
+    import pty, select, signal, fcntl, termios, struct
+    env = dict(env, BROWSER="/usr/bin/true")
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe("claude", ["claude", "auth", "login"], env)
+        finally:
+            os._exit(127)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))   # no wrapping inside the link
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~termios.ECHO                                                 # the code is never echoed back
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    buf, url_sent, deadline, inp = b"", False, time.time() + timeout, sys.stdin.fileno()
+    try:
+        while True:
+            if time.time() > deadline:
+                raise Fail("Sign-in timed out.")
+            ready, _, _ = select.select([fd] + ([inp] if inp is not None else []), [], [], 1.0)
+            if fd in ready:
+                try:
+                    chunk = os.read(fd, 8192)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                buf = (buf + chunk)[-20000:]
+                if not url_sent:
+                    m = re.search(rb"https://[^\s\x07\x1b]*oauth[^\s\x07\x1b]*", buf)
+                    if m:
+                        emit({"event": "url", "url": m.group(0).decode()})
+                        url_sent = True
+            if inp is not None and inp in ready:
+                line = sys.stdin.readline()
+                if not line:            # Helm went away: cancel the login
+                    raise Fail("Sign-in cancelled.")
+                try:
+                    code = (json.loads(line).get("code") or "").strip()
+                except ValueError:
+                    code = ""
+                if code and re.fullmatch(r"[\x21-\x7e]{4,512}", code):
+                    os.write(fd, code.encode() + b"\r")
+                    emit({"event": "code_sent"})
+                else:
+                    emit({"event": "bad_code"})
+        _, status = os.waitpid(pid, 0)
+        pid = None
+        return os.waitstatus_to_exitcode(status)
+    finally:
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def cmd_login(label):
+    check_label(label)
+    tmp = os.path.join(HELM_DIR, "login-" + label)
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, mode=0o700)
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=tmp)
+    norm = unicodedata.normalize("NFC", tmp)
+    service = LIVE_SERVICE + "-" + hashlib.sha256(norm.encode()).hexdigest()[:8]
+    try:
+        say("A browser window opens: sign in with the account for '%s'. Your live login is not touched." % label)
+        rc = login_relay(env) if JSON_OUT else subprocess.run(["claude", "auth", "login"], env=env).returncode
+        if rc != 0:
+            raise Fail("Sign-in didn't finish. If you pasted a code, check it and try again.")
+        blob = kc_read(service)
+        if not blob or "claudeAiOauth" not in blob:
+            raise Fail("Login finished but its saved copy wasn't found in the Keychain.")
+        oauth_account = read_json(os.path.join(tmp, ".claude.json"), {}).get("oauthAccount")
+        sections = account_sections(blob)
+        idx = load_index()
+        other = label_for_uuid(idx, sections["claudeAiOauth"].get("accountUuid"))
+        if other and other != label:
+            raise Fail(f"That account is already saved as '{other}'.")
+        live_uuid = (kc_read(LIVE_SERVICE) or {}).get("claudeAiOauth", {}).get("accountUuid")
+        store_label(label, sections, oauth_account)
+        record(idx, label, oauth_account, sections)
+        save_index(idx)
+        actlog("signin", label=label, email=(oauth_account or {}).get("emailAddress"))
+        say(f"Saved '{label}' ({(oauth_account or {}).get('emailAddress')}).")
+        if JSON_OUT:
+            emit({"event": "saved", "label": label, "email": (oauth_account or {}).get("emailAddress"),
+                  "daysLeft": days_left(sections.get("claudeAiOauth"))})
+        if live_uuid == sections["claudeAiOauth"].get("accountUuid"):
+            say("Note: that's the account currently active; switch to another and back to use the new login.")
+    finally:
+        kc_delete(service)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ---------- checking a saved sign-in ----------
+class RenewLock:
+    """One check or switch per saved account at a time (two renewals of one key would cancel each other)."""
+
+    def __init__(self, label):
+        self.path = os.path.join(HELM_DIR, f".renew-{label}.lock")
+
+    def __enter__(self):
+        import fcntl
+        os.makedirs(HELM_DIR, mode=0o700, exist_ok=True)
+        self.f = open(self.path, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def _stale(o):
+    exp = (o or {}).get("expiresAt") or 0
+    return not exp or exp / 1000 < time.time() + 300
+
+
+def renew_saved(label, stored):
+    """Have Claude Code renew a saved key, in a throwaway config folder (the live login is never touched).
+    Returns ("ok", new_sections) | ("needs_signin", None) | ("unreachable", None)."""
+    old = stored["sections"]["claudeAiOauth"]
+    if SANDBOX and os.environ.get("HELM_CS_FAKE_RENEW"):   # tests: no network
+        r = os.environ["HELM_CS_FAKE_RENEW"]
+        if r == "ok":
+            return "ok", dict(stored["sections"], claudeAiOauth=dict(old, accessToken=old["accessToken"] + "+",
+                              refreshToken=old["refreshToken"] + "+", expiresAt=int((time.time() + 8 * 3600) * 1000)))
+        return r, None
+    tmp = tempfile.mkdtemp(prefix="check-", dir=HELM_DIR)
+    service = "Claude Code-credentials-" + hashlib.sha256(unicodedata.normalize("NFC", tmp).encode()).hexdigest()[:8]
+    try:
+        # Mark the key as expired so Claude Code renews it now; it writes the result back to this folder's item.
+        kc_write(service, dict(stored["sections"], claudeAiOauth=dict(old, expiresAt=int(time.time() * 1000) - 60000)))
+        with open(os.path.join(tmp, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": stored.get("oauthAccount"), "hasCompletedOnboarding": True}, f)
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=tmp, BROWSER="/usr/bin/true")
+        try:
+            subprocess.run(["claude", "auth", "status", "--json"], capture_output=True, text=True, timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            return "unreachable", None
+        after = kc_read(service) or {}
+        o = after.get("claudeAiOauth") or {}
+        if o.get("accessToken") and o.get("accessToken") != old.get("accessToken"):
+            return "ok", account_sections(after)
+        if "claudeAiOauth" in after and not o.get("accessToken") and not o.get("refreshToken"):
+            return "needs_signin", None   # Claude Code blanks a key Anthropic refuses ("Login expired")
+        return "unreachable", None
+    finally:
+        kc_delete(service)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_saved(label, idx):
+    """Does Anthropic still accept this saved (not live) sign-in? Renews the key when it has expired and saves
+    the new one, so the saved copy stays current. Call with RenewLock(label) held.
+    Returns (state, usage) with state "ok" | "needs_signin" | "unreachable" | "in_use"."""
+    stored = kc_read(OUR_PREFIX + label)
+    if not stored:
+        return "needs_signin", None
+    o = stored["sections"].get("claudeAiOauth") or {}
+    live_uuid = (kc_read(LIVE_SERVICE) or {}).get("claudeAiOauth", {}).get("accountUuid")
+    if o.get("accountUuid") and o.get("accountUuid") == live_uuid:
+        return "in_use", None   # Claude Code owns the live key; renewing a copy of it would cancel it
+    entry = idx["accounts"].get(label, {})
+    if not _stale(o):
+        u = {} if SANDBOX else fetch_usage(o)
+        if not u.get("error"):
+            _mark(idx, label, ok=True)
+            return "ok", u
+    # Expired, or the quick read failed: the real test is whether Anthropic renews the key.
+    try:
+        state, sections = renew_saved(label, stored)
+    except Fail:
+        return "unreachable", None
+    if state == "ok":
+        try:
+            store_label(label, sections, stored.get("oauthAccount"))
+        except Fail:
+            store_label(label, sections, stored.get("oauthAccount"))   # one retry: the old key is already cancelled
+        idx["accounts"][label] = dict(entry, refreshTokenExpiresAt=sections["claudeAiOauth"].get("refreshTokenExpiresAt")
+                                      or entry.get("refreshTokenExpiresAt"))
+        _mark(idx, label, ok=True)
+        actlog("renewed", label=label)
+        return "ok", ({} if SANDBOX else fetch_usage(sections["claudeAiOauth"]))
+    if state == "needs_signin":
+        if not entry.get("signinDead"):
+            actlog("needs-signin", label=label, email=entry.get("email"))
+        _mark(idx, label, ok=False)
+    return state, None
+
+
+def _mark(idx, label, ok):
+    cur = load_index()   # re-read: another command may have changed other labels meanwhile
+    e = cur["accounts"].get(label)
+    if e is None:
+        return
+    e = dict(idx["accounts"].get(label, e))
+    e["checkedAt"] = int(time.time())
+    if ok:
+        e.pop("signinDead", None)
+    else:
+        e["signinDead"] = int(time.time())
+    cur["accounts"][label] = idx["accounts"][label] = e
+    save_index(cur)
+
+
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+
+def _limit(x):
+    if not isinstance(x, dict):
+        return None
+    pct = x.get("utilization", x.get("percent"))
+    if pct is None:
+        return None
+    return {"pct": pct, "resetsAt": x.get("resets_at")}
+
+
+def fetch_usage(oauth):
+    """Read-only: the same usage request Claude Code's /usage makes. The token goes only into the
+    request header, never into argv, output or files. Expired access tokens are not refreshed."""
+    import urllib.request
+    tok, exp = (oauth or {}).get("accessToken"), (oauth or {}).get("expiresAt") or 0
+    if not tok:
+        return {"error": "no login"}
+    if exp and exp / 1000 < time.time() + 30:
+        return {"error": "stale"}
+    req = urllib.request.Request(USAGE_URL, headers={"Authorization": "Bearer " + tok, "anthropic-beta": "oauth-2025-04-20",
+                                                      "Content-Type": "application/json", "User-Agent": "claude-switch"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read())
+    except Exception as e:
+        return {"error": "unreachable" if not hasattr(e, "code") else f"http {e.code}"}
+    out = {"session": _limit(d.get("five_hour")), "week": _limit(d.get("seven_day")),
+           "sonnet": _limit(d.get("seven_day_sonnet")), "models": []}
+    for m in (d.get("model_scoped") or []) + (d.get("limits") or []):
+        name = m.get("display_name") or ((m.get("scope") or {}).get("model") or {}).get("display_name")
+        lim = _limit(m)
+        if name and lim and name not in [x["name"] for x in out["models"]]:
+            out["models"].append({"name": name, **lim})
+    return out
+
+
+def cmd_usage():
+    idx = load_index()
+    live = (kc_read(LIVE_SERVICE) or {}).get("claudeAiOauth") or {}
+    rows = []
+    for label, a in sorted(idx["accounts"].items()):
+        if a.get("accountUuid") == live.get("accountUuid"):
+            # The live login belongs to Claude Code: read it, never renew it here.
+            u = fetch_usage(live)
+            rows.append({"label": label, "signin": "in_use", **u})
+            continue
+        with RenewLock(label):
+            state, u = check_saved(label, idx)
+        rows.append({"label": label, "signin": state, **(u or {"error": state})})
+    if JSON_OUT:
+        print(json.dumps(rows))
+        return
+    for r in rows:
+        if r.get("error"):
+            print(f"{r['label']:<10} usage unavailable ({r['error']})")
+            continue
+        parts = [f"{k} {v['pct']:.0f}%" for k, v in (("session", r["session"]), ("week", r["week"])) if v]
+        parts += [f"{m['name']} {m['pct']:.0f}%" for m in r["models"]]
+        print(f"{r['label']:<10} " + "  ".join(parts))
+
+
+def cmd_remove(label):
+    idx = load_index()
+    if label not in idx["accounts"]:
+        raise Fail(f"No saved account '{label}'.")
+    kc_delete(OUR_PREFIX + label)
+    del idx["accounts"][label]
+    save_index(idx)
+    say(f"Forgot '{label}'. (If it's the active login, Claude Code keeps using it.)")
+
+
+def main(argv):
+    args = [a for a in argv if not a.startswith("--")]
+    force = "--force" in argv
+    try:
+        if not args or args[0] == "status":
+            cmd_status()
+        elif args[0] in ("-h", "help"):
+            print(__doc__)
+        elif args[0] == "list":
+            cmd_list()
+        elif args[0] == "usage":
+            cmd_usage()
+        elif args[0] == "save" and len(args) == 2:
+            cmd_save(args[1], force)
+        elif args[0] == "login" and len(args) == 2:
+            cmd_login(args[1])
+        elif args[0] == "remove" and len(args) == 2:
+            cmd_remove(args[1])
+        elif len(args) == 1:
+            cmd_switch(args[0], force)
+        else:
+            print(__doc__)
+            return 2
+    except Fail as e:
+        if JSON_OUT:
+            print(json.dumps({"error": str(e), **({"code": e.code} if e.code else {})}))
+        else:
+            print(f"claude-switch: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

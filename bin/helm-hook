@@ -1,0 +1,18 @@
+#!/usr/bin/python3
+"""Claude Code hook for Helm: forwards the event to the bridge over ~/.helm/bridge.sock and exits.
+Never blocks or fails Claude: 1 s budget, always exit 0, prints nothing."""
+import json, os, socket, sys
+
+try:
+    payload = json.load(sys.stdin)
+    home = os.path.expanduser("~/.helm")
+    token = open(os.path.join(home, "local.token")).read().strip()
+    msg = {"t": "hook", "token": token, "iterm": os.environ.get("ITERM_SESSION_ID"), "payload": payload}
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    s.connect(os.path.join(home, "bridge.sock"))
+    s.sendall((json.dumps(msg) + "\n").encode())
+    s.close()
+except Exception:
+    pass
+sys.exit(0)

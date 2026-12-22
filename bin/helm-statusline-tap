@@ -1,0 +1,48 @@
+#!/usr/bin/python3
+"""Status-line pass-through for Helm.
+
+Claude Code runs this as its status line. It saves the JSON Claude Code provides (context %, model,
+cost, …) to ~/.helm/status/<session_id>.json, then runs YOUR original status-line command with the
+exact same input and prints its output unchanged.
+
+Your original command is stored in ~/.helm/statusline.json ({"command": "..."}).
+Change it with:  helm-statusline-tap --set "<command>"
+"""
+import json, os, subprocess, sys, tempfile
+
+HOME = os.path.expanduser("~/.helm")
+CONF = os.path.join(HOME, "statusline.json")
+OUT = os.path.join(HOME, "status")
+
+
+def original():
+    try:
+        return json.load(open(CONF)).get("command")
+    except Exception:
+        return None
+
+
+if len(sys.argv) == 3 and sys.argv[1] == "--set":
+    os.makedirs(HOME, mode=0o700, exist_ok=True)
+    json.dump({"command": sys.argv[2]}, open(CONF, "w"))
+    print("status line command set")
+    sys.exit(0)
+
+data = sys.stdin.buffer.read()
+# 1. Save the data for Helm (fast, atomic). Failures here must never affect the status line.
+try:
+    sid = json.loads(data).get("session_id")
+    if sid and all(ch.isalnum() or ch == "-" for ch in sid):
+        os.makedirs(OUT, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=OUT, prefix=".tmp-")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(OUT, sid + ".json"))
+except Exception:
+    pass
+# 2. Run the original status line with the same input; pass its output through untouched.
+cmd = original()
+if cmd:
+    r = subprocess.run(cmd, shell=True, input=data, stdout=subprocess.PIPE)
+    sys.stdout.buffer.write(r.stdout)
+    sys.exit(r.returncode)
