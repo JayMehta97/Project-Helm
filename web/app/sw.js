@@ -1,6 +1,6 @@
 // Helm service worker: shows every push (iOS requires a visible notification), opens the right chat on tap,
 // and keeps the app shell available when the Mac can't be reached (network first, cache as fallback).
-const SHELL = "helm-shell-v36";
+const SHELL = "helm-shell-v37";
 const FILES = ["/", "/static/app.css", "/static/app.js", "/static/icon-180.png", "/static/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => { self.skipWaiting(); e.waitUntil(caches.open(SHELL).then((c) => c.addAll(FILES)).catch(() => {})); });

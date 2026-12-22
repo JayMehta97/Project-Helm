@@ -735,12 +735,12 @@ function renderChat() {
       <div class="navstack" id="navstack"><header class="chat-top" id="chathead"></header>${strip()}<div id="todos"></div></div>
       ${S.mode === "chat"
         ? `<div class="scroll" id="threadwrap"><div class="thread" id="thread"></div></div><div class="dock" id="dock"></div>`
-        : `<div class="termwrap"><div class="term${byId(S.cur) ? " mac" : ""}" id="term">Waiting for the screen…</div><button class="latest" id="latest" data-scroll="ctrl-end" hidden>Latest ${ICON.pgdn}</button></div>
+        : `<div class="termwrap"><div class="term${byId(S.cur) ? " mac" : ""}" id="term"><div class="pane"><div class="tbody" id="tbody">Waiting for the screen…</div></div></div><button class="latest" id="latest" data-scroll="ctrl-end" hidden>Latest ${ICON.pgdn}</button></div>
            <div class="typerow"><input id="rawin" placeholder="${!byId(S.cur) ? "Type a command" : "Type into this chat"}" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send"><button class="use" data-act="raw-send">Send</button></div>${keysHtml()}`}
       <div id="sheetwrap"></div>
     </div>`);
     renderChatHead(); syncStack();
-    if (S.mode === "chat") { renderDock(); renderThread(true); bindScroll(); } else { renderScreen(); bindKeys(); }
+    if (S.mode === "chat") { renderDock(); renderThread(true); bindScroll(); } else { S.pan = 0; S.macUp = false; renderScreen(); bindKeys(); }
   } else if (S.mode === "chat") {
     renderDock();
     // The live "working" line at the end of the thread depends on the chat's state and activity.
@@ -1065,10 +1065,27 @@ function keysHtml() {
     <button class="left" data-k="left">←</button><button class="up" data-k="up">↑</button><button class="down" data-k="down">↓</button><button class="right" data-k="right">→</button>
     <button class="enter" data-k="enter">Enter</button></div>`;
 }
+// The Mac's screen is taller than the space here at actual size. It is held at its bottom by layout, never by a
+// scroll position: iOS drops a position set on a box that can't scroll up and down as soon as you swipe it sideways.
+// S.pan = how far up from the bottom it is moved, in px.
+const panMax = () => Math.max(0, $("#tbody").offsetHeight - $("#term").clientHeight);
+function setPan(px, glide) {
+  const b = $("#tbody"); if (!b) return;
+  S.pan = Math.max(0, Math.min(panMax(), px));
+  b.style.transition = glide ? "transform .3s cubic-bezier(.2,.8,.3,1)" : "";
+  b.style.transform = S.pan ? `translateY(${S.pan}px)` : "";
+  const lb = $("#latest"); if (lb) lb.hidden = !(S.macUp || S.pan > 8);
+}
+// Moves by px (down = towards older lines) within the part that doesn't fit; returns what is left for the Mac.
+function panBy(px, glide) {
+  const take = px > 0 ? Math.min(px, panMax() - S.pan) : Math.max(px, -S.pan);
+  if (take) setPan(S.pan + take, glide);
+  return px - take;
+}
 function renderScreen() {
-  const el = $("#term"); if (!el) return;
+  const el = $("#term"), box = $("#tbody"); if (!el || !box) return;
   const s = S.screen[S.cur];
-  if (!s) { el.textContent = !offline() ? "Waiting for the screen…" : "The live screen needs a connection to the Mac."; return; }
+  if (!s) { box.textContent = !offline() ? "Waiting for the screen…" : "The live screen needs a connection to the Mac."; return; }
   const lines = s.lines.map((ln, i) => {
     const ranges = (s.faint && s.faint[i]) || [];
     let html = "", pos = 0;
@@ -1076,23 +1093,25 @@ function renderScreen() {
     return (html + esc(ln.slice(pos))).replace(/\s+$/, "");
   });
   while (lines.length && !lines[lines.length - 1]) lines.pop();
-  if (S.fit) {
-    const cols = Math.max(40, ...s.lines.map((l) => l.replace(/\s+$/, "").length));
-    el.style.fontSize = Math.min(11.2, (el.clientWidth - 16) / (cols * 0.602)).toFixed(2) + "px";
-  } else el.style.fontSize = "";
   const mac = el.classList.contains("mac");
-  const atBottom = mac || el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-  el.innerHTML = lines.join("\n");
-  if (atBottom) el.scrollTop = el.scrollHeight;
+  const atBottom = !mac && el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+  const atTop = mac && S.pan > 0 && S.pan >= panMax() - 1;
+  box.innerHTML = lines.join("\n");
+  if (S.fit) {   // measured, because symbols can be wider than a letter
+    const pad = 20; el.style.fontSize = "10px";
+    el.style.fontSize = Math.min(11.2, Math.floor(1000 * (el.clientWidth - pad) / Math.max(1, box.offsetWidth - pad)) / 100) + "px";
+  } else el.style.fontSize = "";
+  if (!mac) { if (atBottom) el.scrollTop = el.scrollHeight; return; }
   // Claude Code shows "Jump to bottom" / "N new messages" while its view is scrolled up.
-  const lb = $("#latest");
-  if (lb) lb.hidden = !s.lines.slice(-14).some((l) => /Jump to bottom|new messages?\b/.test(l));
+  S.macUp = s.lines.slice(-14).some((l) => /Jump to bottom|new messages?\b/.test(l));
+  setPan(atTop ? Infinity : S.pan || 0);
 }
 function scrollMac(how, n) {
   if (!send({ t: "scroll", req: ++S.req, id: S.cur, how, n })) toast("Not connected to the Mac.", true);
 }
 // Swipe up/down on the live screen scrolls Claude Code's own view on the Mac (wheel events), so the
-// phone shows the whole conversation one screen at a time. Sideways swipes still pan a wide screen.
+// phone shows the whole conversation one screen at a time. The part of that screen that doesn't fit on the phone
+// comes first. Sideways swipes still pan a wide screen.
 function bindTermSwipe() {
   const el = $("#term"); if (!el || !el.classList.contains("mac")) return;
   let y0 = 0, x0 = 0, lastY = 0, lastT = 0, v = 0, axis = null, acc = 0, timer = null;
@@ -1109,23 +1128,31 @@ function bindTermSwipe() {
     if (!axis) { const dx = Math.abs(t.clientX - x0), dy = Math.abs(t.clientY - y0); if (dx < 6 && dy < 6) return; axis = dy >= dx ? "y" : "x"; }
     if (axis !== "y") return;
     e.preventDefault();
-    const d = t.clientY - lastY; acc += d;
+    const d = t.clientY - lastY; acc += panBy(d);
     v = d / Math.max(1, e.timeStamp - lastT); lastY = t.clientY; lastT = e.timeStamp;
     if (!timer) timer = setTimeout(flush, 50);
   }, { passive: false });
   el.addEventListener("touchend", () => {
     if (axis !== "y") return;
     clearTimeout(timer); flush();
-    const extra = Math.min(10, Math.round(Math.abs(v) * 5));   // a short glide after a flick
+    const extra = Math.min(10, Math.round(Math.abs(panBy(v * 120, true)) / 24));   // a short glide after a flick
     if (extra >= 2) scrollMac(v > 0 ? "wheel-up" : "wheel-down", extra);
   }, { passive: true });
 }
+// Half-page keys: first the part that doesn't fit, then the Mac's own view.
+function pageKey(how) {
+  const mac = $("#term").classList.contains("mac"), up = how === "pgup", left = mac ? (up ? panMax() - S.pan : S.pan) : 0;
+  if (left) setPan(up ? Infinity : 0, true);
+  if (left < 45) scrollMac(how);
+}
 function bindKeys() {
   bindTermSwipe();
-  const lb = $("#latest"); if (lb) lb.addEventListener("click", () => scrollMac("ctrl-end"));
+  const tm = $("#term");
+  if (tm && tm.classList.contains("mac") && "ResizeObserver" in window) new ResizeObserver(() => { if (S.pan) setPan(S.pan); }).observe(tm);
+  const lb = $("#latest"); if (lb) lb.addEventListener("click", () => { setPan(0, true); if (S.macUp) scrollMac("ctrl-end"); });
   const k = $("#keys"); if (!k) return;
   k.addEventListener("click", (e) => {
-    const s = e.target.closest("[data-scroll]"); if (s) { scrollMac(s.dataset.scroll); return; }
+    const s = e.target.closest("[data-scroll]"); if (s) { pageKey(s.dataset.scroll); return; }
     const b = e.target.closest("[data-k]"); if (!b) return;
     sendKeys([b.dataset.k], true);
   });
@@ -1246,7 +1273,7 @@ document.addEventListener("click", (e) => {
       if (Date.now() - S.stopArmed < 2500) { S.stopArmed = 0; sendKeys(["esc"], false); toast("Stopping…"); }
       else { S.stopArmed = Date.now(); setTimeout(renderDock, 2600); }
       renderDock(); break;
-    case "fit": S.fit = !S.fit; localStorage.setItem("helm.fit", S.fit ? "1" : ""); t.textContent = S.fit ? "Actual size" : "Fit width"; renderScreen(); setTimeout(() => sendDiag("fit+4s"), 4000); break;
+    case "fit": S.fit = !S.fit; localStorage.setItem("helm.fit", S.fit ? "1" : ""); t.textContent = S.fit ? "Actual size" : "Fit width"; S.pan = 0; renderScreen(); setTimeout(() => sendDiag("fit+4s"), 4000); break;
     case "todos": S.todosOpen = !S.todosOpen; renderTodos(); break;
     case "recap": S.recapOpen = !S.recapOpen; renderDock(); break;
     case "more": loadMore(); break;
@@ -2030,6 +2057,7 @@ async function newChat(body) {
   finally { S.opening = false; if (S.view === "new") render(); }
 }
 function rawSend() {
+  setPan(0, true);   // what you typed shows up at the bottom
   const f = $("#rawin"); if (!f || !f.value) return;
   const text = f.value, req = ++S.req;
   S.pending[req] = { done: (m) => { if (m.ok && f.value === text) f.value = ""; } };

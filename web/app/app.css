@@ -595,7 +595,8 @@ div.fail button { min-height:40px; padding:0 12px; border-radius:10px; backgroun
 #sheetwrap .dim.enter, #modal .dim { animation:fadeIn .2s ease; }
 
 /* ================================================================ Screen mode */
-.term { flex:1; overflow:auto; background:var(--code-bg); padding:12px 10px; font:11.2px/1.32 var(--mono); white-space:pre; color:#C9D2DE; -webkit-overflow-scrolling:touch; }
+.term { flex:1; overflow:auto; background:var(--code-bg); font:11.2px/1.32 var(--mono); white-space:pre; color:#C9D2DE; -webkit-overflow-scrolling:touch; }
+.tbody { width:max-content; padding:12px 10px; }
 .term .f { color:#5E6A82; }
 .term .cur { background:var(--chalk); color:var(--ink); }
 .typerow { flex:none; display:flex; gap:8px; padding:8px 10px 6px; background:#121A26; box-shadow:0 calc(-1 * var(--hw)) 0 var(--rule); }
@@ -628,7 +629,11 @@ div.fail button { min-height:40px; padding:0 12px; border-radius:10px; backgroun
 /* Screen view: scroll Claude Code's own view on the Mac */
 .termwrap { flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
 .termwrap .term { flex:1; }
-.term.mac { overflow-y:hidden; overflow-x:auto; touch-action:pan-x; }
+/* Scrolls sideways only, and nothing sticks out above or below: the pane clips the text and holds its last line at the
+   bottom (short text starts at the top). app.js moves it up and down with a transform (setPan). */
+.term.mac { display:flex; overflow-y:hidden; overflow-x:auto; touch-action:pan-x; }
+.term.mac .pane { flex:1 0 auto; min-height:0; display:flex; flex-direction:column; justify-content:flex-end; overflow:hidden; overflow:clip; }
+.term.mac .tbody { flex:none; margin-bottom:auto; }
 .keys .pg { background:#2A3850; }
 .keys .pg .icon { width:20px; height:20px; }
 .latest { position:absolute; right:12px; bottom:12px; display:flex; align-items:center; gap:6px; padding:0 14px; height:36px; border-radius:18px;
