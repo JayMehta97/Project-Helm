@@ -108,7 +108,7 @@ class Helper:
             for t in w.tabs:
                 for s in t.sessions:
                     job = await s.async_get_variable("jobName") or ""
-                    n += job[:1].isdigit()  # Claude's process name is its version
+                    n += job == "claude" or job[:1].isdigit()  # up to 2.1.353 the process name was the version
             if n > best_n:
                 best, best_n = w, n
         return best

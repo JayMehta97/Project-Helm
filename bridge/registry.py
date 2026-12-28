@@ -50,6 +50,17 @@ def read_status(session_id):
             "model": (d.get("model") or {}).get("display_name")}
 
 
+def read_version(pid):
+    """The Claude Code version a running chat was started with, from its own session file. (The process name was the
+    version up to 2.1.353; since then it is just "claude".)"""
+    try:
+        with open(os.path.join(config.SESSIONS_DIR, f"{pid}.json")) as f:
+            v = json.load(f).get("version")
+        return v if isinstance(v, str) and v else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def find_transcript(session_id):
     hits = glob.glob(os.path.join(config.PROJECTS_DIR, "*", f"{session_id}.jsonl"))
     return hits[0] if hits else None
@@ -68,7 +79,7 @@ class Chat:
         self.laptop_typing_at = 0.0
         self.ctx = self.model = self.mode = None
         self.branch = None   # git branch of the chat's folder, read from the repo on every refresh
-        self.version = None  # Claude Code version (iTerm2 shows it as the tab's job name)
+        self.version = None  # Claude Code version this chat runs (read_version)
         self.hook_at = 0.0   # last hook event from this chat
         self.working_since = None
         self.last_hook = None
@@ -166,10 +177,11 @@ class Registry:
                 if c.session_id != a.get("sessionId"):
                     c.session_id = a.get("sessionId")
                     c.transcript = find_transcript(c.session_id)
+                if c.pid != a.get("pid"):   # new process in this tab: maybe another version
+                    c.version = None
                 c.pid, c.cwd, c.name = a.get("pid"), a.get("cwd"), a.get("name")
                 c.branch = projects.branch_of(c.cwd) if c.cwd else None
-                job = s.get("job") or ""
-                c.version = job if job[:1].isdigit() else c.version
+                c.version = c.version or read_version(c.pid)
                 c.status, c.waiting_for = a.get("status"), a.get("waitingFor")
                 was = c.state
                 c.state = {"busy": "working", "waiting": "blocked", "idle": "idle"}.get(c.status, "idle")
